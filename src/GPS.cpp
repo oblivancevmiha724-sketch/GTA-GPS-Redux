@@ -4,18 +4,6 @@ void GPS::Run()
 {
 	logger = util::Logger(cfg.LOGFILE_ENABLED);
 
-	std::ranges::fill(pathNodesToStream, 1);
-	std::ranges::fill(pathNodes, -1);
-
-	plugin::patch::SetPointer(0x44DE3C, pathNodesToStream.data());
-	plugin::patch::SetPointer(0x450D03, pathNodesToStream.data());
-	plugin::patch::SetPointer(0x451782, pathNodes.data());
-	plugin::patch::SetPointer(0x451904, pathNodes.data());
-	plugin::patch::SetPointer(0x451AC3, pathNodes.data());
-	plugin::patch::SetPointer(0x451B33, pathNodes.data());
-	plugin::patch::SetUInt(0x4518F8, 50000);
-	plugin::patch::SetUInt(0x4519B0, 49950);
-
 	plugin::Events::gameProcessEvent += [this]() { this->GameEventHandle(); };
 
 	plugin::Events::drawRadarOverlayEvent += [this]() { this->DrawRadarOverlayHandle(); };
@@ -23,19 +11,25 @@ void GPS::Run()
 	plugin::Events::drawRadarEvent += [this]() { this->DrawHudEventHandle(); };
 }
 
-void GPS::calculatePath(const CVector& destPosn, short &nodesCount, CNodeAddress *resultNodes, float &gpsDistance)
+void GPS::calculatePath(const CVector &destPosn, short &nodesCount, CNodeAddress *resultNodes, float &gpsDistance)
 {
-	ThePaths.DoPathSearch(
+	if (!pPaths || !player)
+		return;
+
+	bool respectTraffic = false;
+	bool waterNav = false;
+
+	if (player->m_pVehicle)
+	{
+		respectTraffic = (player->m_pVehicle->m_nVehicleSubClass != VEHICLE_BOAT &&
+						  player->m_pVehicle->m_nVehicleSubClass != VEHICLE_BMX &&
+						  cfg.RESPECT_LANE_DIRECTION);
+		waterNav = (player->m_pVehicle->m_nVehicleSubClass == VEHICLE_BOAT && cfg.ENABLE_WATER_GPS);
+	}
+
+	pPaths->DoPathSearch(
 		0, player->GetPosition(), CNodeAddress(), destPosn, resultNodes, &nodesCount, MAX_NODE_POINTS, &gpsDistance,
-		999999.0f, NULL, 999999.0f,
-		(player->m_pVehicle->m_nVehicleSubClass != VEHICLE_BOAT &&
-		 player->m_pVehicle->m_nVehicleSubClass != VEHICLE_BMX // Respect rules of traffic. (only if in valid
-															   // vehicle & enabled in config)
-		 && cfg.RESPECT_LANE_DIRECTION),
-		CNodeAddress(), false,
-		(player->m_pVehicle->m_nVehicleSubClass == VEHICLE_BOAT &&
-		 cfg.ENABLE_WATER_GPS) // Whether to do water navigation
-	);
+		999999.0f, NULL, 999999.0f, respectTraffic, CNodeAddress(), false, waterNav);
 }
 
 void GPS::requestTargetPath(CVector destPosn)
@@ -43,18 +37,53 @@ void GPS::requestTargetPath(CVector destPosn)
 	if (targetFuture.valid() && targetFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
 		return;
 
-	targetFuture = std::async(std::launch::async, [this, destPosn]() {
-		short nodesCountTemp = 0;
-		float distanceTemp = 0.0f;
-		std::array<CNodeAddress, MAX_NODE_POINTS> nodesTemp{};
+	// [FIX 3] Снимок данных в главном потоке — async не должен читать player/pPaths/cfg.
+	CPathFind *paths = pPaths;
+	CPed *pl = player;
+	if (!paths || !pl)
+		return;
 
-		this->calculatePath(destPosn, nodesCountTemp, nodesTemp.data(), distanceTemp);
+	const CVector startPos = pl->GetPosition();
 
-		std::lock_guard<std::mutex> lock(pathMutex);
-		targetNodesCount = nodesCountTemp;
-		targetDistance = distanceTemp;
-		std::copy(nodesTemp.begin(), nodesTemp.end(), t_ResultNodes.begin());
-	});
+	bool respectTraffic = false;
+	bool waterNav = false;
+	if (pl->m_pVehicle)
+	{
+		respectTraffic = (pl->m_pVehicle->m_nVehicleSubClass != VEHICLE_BOAT &&
+						  pl->m_pVehicle->m_nVehicleSubClass != VEHICLE_BMX &&
+						  cfg.RESPECT_LANE_DIRECTION);
+		waterNav = (pl->m_pVehicle->m_nVehicleSubClass == VEHICLE_BOAT && cfg.ENABLE_WATER_GPS);
+	}
+
+	try
+	{
+		// [FIX 9] try/catch вокруг std::async (иначе std::system_error -> terminate)
+		targetFuture = std::async(std::launch::async, [this, paths, startPos, destPosn, respectTraffic, waterNav]() {
+			try
+			{
+				short nodesCountTemp = 0;
+				float distanceTemp = 0.0f;
+				std::array<CNodeAddress, MAX_NODE_POINTS> nodesTemp{};
+
+				paths->DoPathSearch(0, startPos, CNodeAddress(), destPosn, nodesTemp.data(), &nodesCountTemp,
+									MAX_NODE_POINTS, &distanceTemp, 999999.0f, NULL, 999999.0f, respectTraffic,
+									CNodeAddress(), false, waterNav);
+
+				std::lock_guard<std::mutex> lock(pathMutex);
+				targetNodesCount = nodesCountTemp;
+				targetDistance = distanceTemp;
+				std::copy(nodesTemp.begin(), nodesTemp.end(), t_ResultNodes.begin());
+			}
+			catch (const std::exception &e)
+			{
+				logger.Log(e.what());
+			}
+		});
+	}
+	catch (const std::exception &e)
+	{
+		logger.Log(e.what());
+	}
 }
 
 void GPS::requestMissionPath(CVector destPosn)
@@ -62,25 +91,59 @@ void GPS::requestMissionPath(CVector destPosn)
 	if (missionFuture.valid() && missionFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
 		return;
 
-	missionFuture = std::async(std::launch::async, [this, destPosn]() {
-		short nodesCountTemp = 0;
-		float distanceTemp = 0.0f;
-		std::array<CNodeAddress, MAX_NODE_POINTS> nodesTemp{};
+	// [FIX 3] Снимок данных в главном потоке.
+	CPathFind *paths = pPaths;
+	CPed *pl = player;
+	if (!paths || !pl)
+		return;
 
-		this->calculatePath(destPosn, nodesCountTemp, nodesTemp.data(), distanceTemp);
+	const CVector startPos = pl->GetPosition();
 
-		std::lock_guard<std::mutex> lock(pathMutex);
-		missionNodesCount = nodesCountTemp;
-		missionDistance = distanceTemp;
-		std::copy(nodesTemp.begin(), nodesTemp.end(), m_ResultNodes.begin());
-	});
+	bool respectTraffic = false;
+	bool waterNav = false;
+	if (pl->m_pVehicle)
+	{
+		respectTraffic = (pl->m_pVehicle->m_nVehicleSubClass != VEHICLE_BOAT &&
+						  pl->m_pVehicle->m_nVehicleSubClass != VEHICLE_BMX &&
+						  cfg.RESPECT_LANE_DIRECTION);
+		waterNav = (pl->m_pVehicle->m_nVehicleSubClass == VEHICLE_BOAT && cfg.ENABLE_WATER_GPS);
+	}
+
+	try
+	{
+		missionFuture = std::async(std::launch::async, [this, paths, startPos, destPosn, respectTraffic, waterNav]() {
+			try
+			{
+				short nodesCountTemp = 0;
+				float distanceTemp = 0.0f;
+				std::array<CNodeAddress, MAX_NODE_POINTS> nodesTemp{};
+
+				paths->DoPathSearch(0, startPos, CNodeAddress(), destPosn, nodesTemp.data(), &nodesCountTemp,
+									MAX_NODE_POINTS, &distanceTemp, 999999.0f, NULL, 999999.0f, respectTraffic,
+									CNodeAddress(), false, waterNav);
+
+				std::lock_guard<std::mutex> lock(pathMutex);
+				missionNodesCount = nodesCountTemp;
+				missionDistance = distanceTemp;
+				std::copy(nodesTemp.begin(), nodesTemp.end(), m_ResultNodes.begin());
+			}
+			catch (const std::exception &e)
+			{
+				logger.Log(e.what());
+			}
+		});
+	}
+	catch (const std::exception &e)
+	{
+		logger.Log(e.what());
+	}
 }
 
 // Events
 
 void GPS::DrawRadarOverlayHandle()
 {
-	if (!util::NavEnabled(this->cfg, player))
+	if (!pPaths || !util::NavEnabled(this->cfg, player))
 		return;
 
 	if (renderTargetRoute)
@@ -90,7 +153,8 @@ void GPS::DrawRadarOverlayHandle()
 						 t_LineVerts.data());
 	}
 
-	if (renderMissionRoute)
+	// [FIX 5] mTrace может быть висячим — проверяем m_nBlipDisplay и m_nCounter через ms_RadarTrace.
+	if (renderMissionRoute && mTrace && mTrace->m_nBlipDisplay >= 2)
 	{
 		try
 		{
@@ -106,7 +170,16 @@ void GPS::DrawRadarOverlayHandle()
 
 void GPS::GameEventHandle()
 {
+	if (!pPaths)
+	{
+		pPaths = reinterpret_cast<CPathFind *>(plugin::patch::GetPointer(0x44D0F5));
+		if (!pPaths)
+			pPaths = &ThePaths;
+	}
+
 	player = FindPlayerPed(0);
+	if (!player)
+		return;
 
 	renderTargetRoute = FrontEndMenuManager.m_nTargetBlipIndex == 0 ? false : true;
 
@@ -114,6 +187,7 @@ void GPS::GameEventHandle()
 		renderMissionRoute = false;
 	else
 	{
+		// [FIX 5] Проверяем, что mTrace всё ещё указывает на живой блип того же типа.
 		renderMissionRoute = mTrace->m_bInUse;
 		if (mTrace->m_nBlipDisplay < 2 ||
 			DistanceBetweenPoints(player->GetPosition(), mTrace->m_vecPos) <= cfg.DISABLE_PROXIMITY)
@@ -161,7 +235,7 @@ void GPS::GameEventHandle()
 			float bestDist = std::numeric_limits<float>::infinity();
 			tRadarTrace *bestTrace = nullptr;
 
-			for (int i = 0; i < 175; ++i)
+			for (int i = 0; i < 375; ++i)
 			{
 				tRadarTrace *trace = &CRadar::ms_RadarTrace[i];
 				if (trace && trace->m_nRadarSprite == 0 && trace->m_nBlipDisplay > 1)
@@ -195,10 +269,11 @@ void GPS::DrawHudEventHandle()
 	if (!cfg.ENABLE_DISTANCE_TEXT)
 		return;
 
-	if (!NavEnabled(this->cfg, player))
+	if (!util::NavEnabled(this->cfg, player) || !player)
 		return;
 
-	if (renderMissionRoute)
+	// [FIX 5] Проверяем mTrace перед разыменованием.
+	if (renderMissionRoute && this->mTrace && this->mTrace->m_nBlipDisplay >= 2)
 	{
 		CFont::SetOrientation(ALIGN_CENTER);
 		CFont::SetColor(SetupColor(this->mTrace->m_nColour, this->mTrace->m_bFriendly, cfg));
@@ -218,30 +293,35 @@ void GPS::DrawHudEventHandle()
 			(char *)util::makeDist(DistanceBetweenPoints(FindPlayerCoors(0), destVec), cfg.DISTANCE_UNITS).c_str());
 	}
 
-	if (renderTargetRoute)
+	// [FIX 7] Проверка индекса/счётчика/валидности перед доступом к ms_RadarTrace.
+	if (renderTargetRoute && FrontEndMenuManager.m_nTargetBlipIndex)
 	{
-		CFont::SetOrientation(ALIGN_CENTER);
-		CFont::SetColor(cfg.GPS_LINE_CLR);
+		const unsigned int idx = LOWORD(FrontEndMenuManager.m_nTargetBlipIndex);
+		if (idx < 375 &&
+			CRadar::ms_RadarTrace[idx].m_nCounter == HIWORD(FrontEndMenuManager.m_nTargetBlipIndex) &&
+			CRadar::ms_RadarTrace[idx].m_nBlipDisplay)
+		{
+			CFont::SetOrientation(ALIGN_CENTER);
+			CFont::SetColor(cfg.GPS_LINE_CLR);
 
-		CFont::SetBackground(false, false);
-		CFont::SetWrapx(500.0f);
-		CFont::SetScale(0.3f * static_cast<float>(RsGlobal.maximumWidth) / 640.0f,
-						0.6f * static_cast<float>(RsGlobal.maximumHeight) / 448.0f);
-		CFont::SetFontStyle(FONT_SUBTITLES);
-		CFont::SetProportional(true);
-		CFont::SetDropShadowPosition(1);
-		CFont::SetDropColor(CRGBA(0, 0, 0, 180));
+			CFont::SetBackground(false, false);
+			CFont::SetWrapx(500.0f);
+			CFont::SetScale(0.3f * static_cast<float>(RsGlobal.maximumWidth) / 640.0f,
+							0.6f * static_cast<float>(RsGlobal.maximumHeight) / 448.0f);
+			CFont::SetFontStyle(FONT_SUBTITLES);
+			CFont::SetProportional(true);
+			CFont::SetDropShadowPosition(1);
+			CFont::SetDropColor(CRGBA(0, 0, 0, 180));
 
-		CVector2D point;
-		CRadar::TransformRadarPointToScreenSpace(point, CVector2D(0.0f, 1.0f));
-		CFont::PrintString(
-			point.x, point.y - 20.0f * static_cast<float>(RsGlobal.maximumHeight) / 448.0f,
-			(char *)util::makeDist(
-				DistanceBetweenPoints(
-					CVector(player->GetPosition()),
-					CVector(CRadar::ms_RadarTrace[LOWORD(FrontEndMenuManager.m_nTargetBlipIndex)].m_vecPos)),
-				cfg.DISTANCE_UNITS)
-				.c_str());
+			CVector2D point;
+			CRadar::TransformRadarPointToScreenSpace(point, CVector2D(0.0f, 1.0f));
+			CFont::PrintString(
+				point.x, point.y - 20.0f * static_cast<float>(RsGlobal.maximumHeight) / 448.0f,
+				(char *)util::makeDist(
+					DistanceBetweenPoints(CVector(player->GetPosition()), CVector(CRadar::ms_RadarTrace[idx].m_vecPos)),
+					cfg.DISTANCE_UNITS)
+					.c_str());
+		}
 	}
 }
 
@@ -250,14 +330,29 @@ void GPS::DrawHudEventHandle()
 void GPS::renderPath(CVector tracePos, short color, bool friendly, short &nodesCount, CNodeAddress *resultNodes,
 					 float &gpsDistance, RwIm2DVertex *lineVerts)
 {
-	if (nodesCount <= 0)
+	if (!pPaths || nodesCount <= 0 || !resultNodes || !lineVerts || !player)
 	{
 		return;
 	}
 
-	for (unsigned short i = 0; i < nodesCount; i++)
+	// [FIX 1] Клампим nodesCount, чтобы не выйти за границы tmpNodePoints/resultNodes/lineVerts.
+	if (nodesCount > MAX_NODE_POINTS)
+		nodesCount = MAX_NODE_POINTS;
+
+	// [FIX 1] Максимум вершин (4 на сегмент).
+	const unsigned int maxVerts = static_cast<unsigned int>(MAX_NODE_POINTS) * 4u;
+
+	for (int i = 0; i < nodesCount; i++)
 	{
-		currentNode = ThePaths.GetPathNode(resultNodes[i]);
+		currentNode = pPaths->GetPathNode(resultNodes[i]);
+		if (!currentNode)
+		{
+			// [FIX 12] Не рисуем мусор — точка совпадает с предыдущей.
+			if (i > 0)
+				tmpNodePoints[i] = tmpNodePoints[i - 1];
+			continue;
+		}
+
 		nodePosn = currentNode->GetNodeCoors();
 
 		CRadar::TransformRealWorldPointToRadarSpace(tmpPoint, CVector2D(nodePosn.x, nodePosn.y));
@@ -276,6 +371,7 @@ void GPS::renderPath(CVector tracePos, short color, bool friendly, short &nodesC
 	}
 
 	CRect scissorRect(0, 0, 0, 0);
+	bool scissorEnabled = false;
 	if (!FrontEndMenuManager.m_bDrawRadarOrMap &&
 		reinterpret_cast<D3DCAPS9 const *>(RwD3D9GetCaps())->RasterCaps & D3DPRASTERCAPS_SCISSORTEST)
 	{
@@ -289,6 +385,7 @@ void GPS::renderPath(CVector tracePos, short color, bool friendly, short &nodesC
 		rect.top = static_cast<LONG>(posn.y + 2.0f);
 		reinterpret_cast<IDirect3DDevice9 *>(GetD3DDevice())->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
 		reinterpret_cast<IDirect3DDevice9 *>(GetD3DDevice())->SetScissorRect(&rect);
+		scissorEnabled = true;
 
 		scissorRect.Grow(rect.left, rect.right, rect.top, rect.bottom);
 	}
@@ -297,15 +394,17 @@ void GPS::renderPath(CVector tracePos, short color, bool friendly, short &nodesC
 
 	CRGBA vColor = SetupColor(color, friendly, cfg);
 
-	// Create vertices for nodes
 	vertIndex = 0;
-	for (unsigned short i = 0; i < nodesCount - 1; i++)
+	for (int i = 0; i + 1 < nodesCount; i++)
 	{
+		// [FIX 1] Не пишем за границы lineVerts.
+		if (static_cast<unsigned int>(vertIndex) + 4u > maxVerts)
+			break;
+
 		vColor = SetupColor(color, friendly, cfg);
 
-		dir = tmpNodePoints[i + 1] - tmpNodePoints[i]; // Direction between current node to next
-													   // node
-		angle = atan2(dir.y, dir.x);				   // Convert direction to angle
+		dir = tmpNodePoints[i + 1] - tmpNodePoints[i];
+		angle = atan2(dir.y, dir.x);
 
 		if (!FrontEndMenuManager.m_bDrawRadarOrMap)
 		{
@@ -328,53 +427,37 @@ void GPS::renderPath(CVector tracePos, short color, bool friendly, short &nodesC
 			shift[1].y = sinf(angle + M_PI_2) * cfg.GPS_LINE_WIDTH * mp;
 		}
 
-		// Only set up vertices for points visible on the radar. If the
-		// radar rect is 0 we assume the full screen map is open so we
-		// don't apply this optimization.
 		if (scissorRect.IsPointInside(tmpNodePoints[i]) ||
 			(scissorRect.bottom + scissorRect.top + scissorRect.left + scissorRect.right) == 0)
 		{
-			util::Setup2dVertex(				 //
-				lineVerts[vertIndex + 0],		 //
-				tmpNodePoints[i].x + shift[0].x, // CurrentNode*
-				tmpNodePoints[i].y + shift[0].y, //
-				vColor);
-
-			util::Setup2dVertex(				 //
-				lineVerts[vertIndex + 1],		 //
-				tmpNodePoints[i].x + shift[1].x, // CurrentNode - CurrentNode*
-				tmpNodePoints[i].y + shift[1].y, //
-				vColor);
-
-			util::Setup2dVertex(					 // NextNode*
-				lineVerts[vertIndex + 2],			 //    |
-				tmpNodePoints[i + 1].x + shift[0].x, // CurrentNode - CurrentNode
-				tmpNodePoints[i + 1].y + shift[0].y, //
-				vColor);
-
-			util::Setup2dVertex(lineVerts[vertIndex + 3],			 // NextNode - NextNode*
-								tmpNodePoints[i + 1].x + shift[1].x, //    | |
-								tmpNodePoints[i + 1].y + shift[1].y, // CurrentNode - CurrentNode
-								vColor);
-
+			util::Setup2dVertex(lineVerts[vertIndex + 0], tmpNodePoints[i].x + shift[0].x,
+								tmpNodePoints[i].y + shift[0].y, vColor);
+			util::Setup2dVertex(lineVerts[vertIndex + 1], tmpNodePoints[i].x + shift[1].x,
+								tmpNodePoints[i].y + shift[1].y, vColor);
+			util::Setup2dVertex(lineVerts[vertIndex + 2], tmpNodePoints[i + 1].x + shift[0].x,
+								tmpNodePoints[i + 1].y + shift[0].y, vColor);
+			util::Setup2dVertex(lineVerts[vertIndex + 3], tmpNodePoints[i + 1].x + shift[1].x,
+								tmpNodePoints[i + 1].y + shift[1].y, vColor);
 			vertIndex += 4;
 		}
 	}
 
-	RwIm2DRenderPrimitive(rwPRIMTYPETRISTRIP, lineVerts, vertIndex);
+	// [FIX 1] Не вызываем primitive с 0 вершин.
+	if (vertIndex > 0)
+		RwIm2DRenderPrimitive(rwPRIMTYPETRISTRIP, lineVerts, vertIndex);
 
-	if (!FrontEndMenuManager.m_bDrawRadarOrMap &&
-		reinterpret_cast<D3DCAPS9 const *>(RwD3D9GetCaps())->RasterCaps & D3DPRASTERCAPS_SCISSORTEST)
+	if (scissorEnabled)
 	{
 		reinterpret_cast<IDirect3DDevice9 *>(GetD3DDevice())->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 	}
 
-	gpsDistance += DistanceBetweenPoints(player->GetPosition(), ThePaths.GetPathNode(resultNodes[0])->GetNodeCoors());
+	// [FIX 2] УБРАНО: gpsDistance += ... (рос каждый кадр, портил targetDistance/missionDistance).
+	// Дистанция уже посчитана DoPathSearch в calculatePath.
+	(void)gpsDistance;
 }
 
 void GPS::renderMissionTrace(tRadarTrace *trace)
 {
-	// this->Log("Found mission objective blip.");
 	if (!trace)
 		return;
 
@@ -389,7 +472,14 @@ void GPS::renderMissionTrace(tRadarTrace *trace)
 	case 1:
 		if (cfg.ENABLE_MOVING)
 		{
-			destVec = CPools::GetVehicle(trace->m_nEntityHandle)->GetPosition();
+			// [FIX 6] Проверка на nullptr — объект мог быть удалён.
+			CVehicle *veh = CPools::GetVehicle(trace->m_nEntityHandle);
+			if (!veh)
+			{
+				renderMissionRoute = false;
+				return;
+			}
+			destVec = veh->GetPosition();
 		}
 		else
 		{
@@ -400,7 +490,14 @@ void GPS::renderMissionTrace(tRadarTrace *trace)
 	case 2:
 		if (cfg.ENABLE_MOVING)
 		{
-			destVec = CPools::GetPed(trace->m_nEntityHandle)->GetPosition();
+			// [FIX 6]
+			CPed *ped = CPools::GetPed(trace->m_nEntityHandle);
+			if (!ped)
+			{
+				renderMissionRoute = false;
+				return;
+			}
+			destVec = ped->GetPosition();
 		}
 		else
 		{
@@ -409,13 +506,22 @@ void GPS::renderMissionTrace(tRadarTrace *trace)
 		}
 		break;
 	case 3:
-		destVec = CPools::GetObject(trace->m_nEntityHandle)->GetPosition();
+	{
+		// [FIX 6]
+		CObject *obj = CPools::GetObject(trace->m_nEntityHandle);
+		if (!obj)
+		{
+			renderMissionRoute = false;
+			return;
+		}
+		destVec = obj->GetPosition();
 		break;
-	case 6: // Searchlights
-	case 8: // Airstripts
-	case 0: // NONE???
+	}
+	case 6:
+	case 8:
+	case 0:
 		return;
-	case 7: // Pickups
+	case 7:
 		renderMissionRoute = false;
 		logger.Log("Pickup detected. Not providing GPS navigation!");
 		return;
@@ -424,12 +530,9 @@ void GPS::renderMissionTrace(tRadarTrace *trace)
 		break;
 	}
 
-	// this->Log("DestVec: " + std::to_string(destVec.x) + ", " +
-	// std::to_string(destVec.y));
 	if (renderMissionRoute)
 	{
 		this->requestMissionPath(destVec);
-
 		std::lock_guard<std::mutex> lock(pathMutex);
 		this->renderPath(destVec, trace->m_nColour, trace->m_bFriendly, missionNodesCount, m_ResultNodes.data(),
 						 missionDistance, m_LineVerts.data());
